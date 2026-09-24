@@ -5517,12 +5517,26 @@ function getIRScore(fc, di, spot) {
   // (§11d, h.kosch_sigma), pas d'un calcul indépendant qui ignore la brume/AOD.
   const distKm = spot?.dist_km ?? null;
   let outOfRangeIr = false;
+  let nearRangeLimitIr = false;
   let dVisIr = null;
+  let rangeRatioIr = null;
+  let rangeFactorIr = 1;
+  // Transition progressive au lieu d'un plafond brutal (cliff-edge) à dVisIr :
+  // en-deçà de RF_START × dVisIr, aucune pénalité ; au-delà de RF_END × dVisIr,
+  // pénalité maximale (équivalente à l'ancien plafond dur à 25) ; entre les deux,
+  // interpolation linéaire — corrige les sauts type 100→25 pour quelques km
+  // d'écart entre deux cibles proches du seuil (cf. retour terrain 26/09).
+  const RF_START = 0.85, RF_END = 1.25, RF_MIN = 0.25;
   if (h.kosch_sigma !== null && h.kosch_sigma !== undefined && distKm !== null && distKm > 0) {
     const sigmaIr = h.kosch_sigma / IR_RATIO_RAYLEIGH_VS_VISIBLE;
     const C0 = h.kosch_C0 ?? 1.0;
     dVisIr = -Math.log(IR_KOSCH_EPSILON / C0) / sigmaIr;
-    outOfRangeIr = distKm > dVisIr;
+    rangeRatioIr = distKm / dVisIr;
+    if (rangeRatioIr <= RF_START) rangeFactorIr = 1;
+    else if (rangeRatioIr >= RF_END) rangeFactorIr = RF_MIN;
+    else rangeFactorIr = 1 - (1 - RF_MIN) * (rangeRatioIr - RF_START) / (RF_END - RF_START);
+    outOfRangeIr = rangeRatioIr >= RF_END;
+    nearRangeLimitIr = rangeRatioIr > RF_START && rangeRatioIr < RF_END;
   }
 
   // ── Correction 2 : nuages moyens/hauts bloquent l'IR comme le visible ──
@@ -5552,11 +5566,10 @@ function getIRScore(fc, di, spot) {
   // fixe, pour ne pas fausser les scores bas.
   const rawTotal = pwvPts + spreadPts + visPts + cloudPts + midHighCloudPts;
   let total = Math.min(100, Math.max(0, Math.round(rawTotal * 100 / 115)));
-  if (outOfRangeIr) {
-    // Cible hors de portée même en IR : plafonne le score plutôt que de l'ignorer.
-    total = Math.min(total, 25);
-  }
-  return { score: total, pwvPts, spreadPts, visPts, cloudPts, midHighCloudPts, pwv, spread, vis, cl, cm, ch, filterReco, outOfRangeIr, dVisIr, distKm };
+  // Cible hors de portée ou proche de la limite en IR : modulation progressive
+  // du score plutôt qu'un plafond brutal (voir RF_START/RF_END ci-dessus).
+  total = Math.round(total * rangeFactorIr);
+  return { score: total, pwvPts, spreadPts, visPts, cloudPts, midHighCloudPts, pwv, spread, vis, cl, cm, ch, filterReco, outOfRangeIr, nearRangeLimitIr, dVisIr, rangeRatioIr, distKm };
 }
 
 function getIRScoreVal(fc, di, spot) {
@@ -6032,13 +6045,13 @@ function getCreneauBadge() {
 function buildIRCard(fc, di, spot, dateLabel) {
   const ir = getIRScore(fc, di, spot);
   if (!ir) return '';
-  const { score, pwvPts, spreadPts, visPts, cloudPts, midHighCloudPts, pwv, spread, vis, cl, cm, ch, filterReco, outOfRangeIr, dVisIr, distKm } = ir;
-  const color = outOfRangeIr ? '#f87171' : score >= 70 ? '#4ade80' : score >= 45 ? '#fbbf24' : '#f87171';
-  const label = outOfRangeIr ? 'HORS DE PORTÉE' : score >= 70 ? 'FAVORABLE' : score >= 45 ? 'CORRECT' : 'DÉFAVORABLE';
+  const { score, pwvPts, spreadPts, visPts, cloudPts, midHighCloudPts, pwv, spread, vis, cl, cm, ch, filterReco, outOfRangeIr, nearRangeLimitIr, dVisIr, rangeRatioIr, distKm } = ir;
+  const color = outOfRangeIr ? '#f87171' : nearRangeLimitIr ? '#fb923c' : score >= 70 ? '#4ade80' : score >= 45 ? '#fbbf24' : '#f87171';
+  const label = outOfRangeIr ? 'HORS DE PORTÉE' : nearRangeLimitIr ? 'LIMITE DE PORTÉE' : score >= 70 ? 'FAVORABLE' : score >= 45 ? 'CORRECT' : 'DÉFAVORABLE';
   const filterColor = filterReco === '920nm' ? '#c084fc' : filterReco === '850nm' ? '#f97316' : '#fbbf24';
   const payload = btoa(unescape(encodeURIComponent(JSON.stringify({
     score, pwvPts, spreadPts, visPts, cloudPts, midHighCloudPts, pwv, spread, vis, cl, cm, ch, filterReco,
-    outOfRangeIr, dVisIr, distKm,
+    outOfRangeIr, nearRangeLimitIr, dVisIr, rangeRatioIr, distKm,
     spotName: spot.name, dateLabel
   }))));
   return `<div onclick="openIRModal('${payload}')" style="cursor:pointer;background:none;border:none;box-shadow:none;border-radius:12px;overflow:hidden;display:flex;flex-direction:column;align-items:stretch;width:100%;">
@@ -6139,9 +6152,9 @@ function openIPRModal(dataB64) {
 
 function openIRModal(dataB64) {
   const d = JSON.parse(decodeURIComponent(escape(atob(dataB64))));
-  const { score, pwvPts, spreadPts, visPts, cloudPts, midHighCloudPts, pwv, spread, vis, cl, cm, ch, filterReco, outOfRangeIr, dVisIr, distKm, spotName, dateLabel } = d;
-  const scColor = outOfRangeIr ? '#f87171' : score >= 70 ? '#4ade80' : score >= 45 ? '#fbbf24' : '#f87171';
-  const label = outOfRangeIr ? 'HORS DE PORTÉE' : score >= 70 ? 'FAVORABLE' : score >= 45 ? 'CORRECT' : 'DÉFAVORABLE';
+  const { score, pwvPts, spreadPts, visPts, cloudPts, midHighCloudPts, pwv, spread, vis, cl, cm, ch, filterReco, outOfRangeIr, nearRangeLimitIr, dVisIr, rangeRatioIr, distKm, spotName, dateLabel } = d;
+  const scColor = outOfRangeIr ? '#f87171' : nearRangeLimitIr ? '#fb923c' : score >= 70 ? '#4ade80' : score >= 45 ? '#fbbf24' : '#f87171';
+  const label = outOfRangeIr ? 'HORS DE PORTÉE' : nearRangeLimitIr ? 'LIMITE DE PORTÉE' : score >= 70 ? 'FAVORABLE' : score >= 45 ? 'CORRECT' : 'DÉFAVORABLE';
   const filterColor = filterReco === '920nm' ? '#c084fc' : filterReco === '850nm' ? '#f97316' : '#fbbf24';
 
   const fmtParam = (icon, name, val, unit, pts, max, verdict) => {
@@ -6169,6 +6182,8 @@ function openIRModal(dataB64) {
 
   const conseil = outOfRangeIr
     ? `Cible hors de portée même en infrarouge (portée IR estimée ≈ ${dVisIr != null ? Math.round(dVisIr) : '—'} km pour ${distKm != null ? Math.round(distKm) : '—'} km à parcourir). L'avantage Rayleigh de l'IR ne suffit pas à compenser l'extinction sur cette distance — inutile de tenter la session IR aujourd'hui.`
+    : nearRangeLimitIr
+    ? `Cible proche de la limite de portée estimée en infrarouge (≈ ${dVisIr != null ? Math.round(dVisIr) : '—'} km pour ${distKm != null ? Math.round(distKm) : '—'} km à parcourir). La distance peut jouer en défaveur de la vision selon les micro-variations du moment — tentative possible mais résultat incertain, ne comptez pas uniquement sur les paramètres atmosphériques ci-dessous.`
     : score >= 70
     ? `Conditions excellentes pour la photo IR NIR. Filtre <strong style="color:${filterColor}">${filterReco}</strong> recommandé pour maximiser la pénétration atmosphérique.`
     : score >= 45
@@ -6187,7 +6202,7 @@ function openIRModal(dataB64) {
       <span style="font-size:18px;letter-spacing:.1em;color:${scColor};font-weight:700">${label}</span>
       <span style="margin-left:16px;font-size:15px;color:${filterColor}">⬛ Filtre conseillé : <strong>${filterReco}</strong></span>
     </div>
-    ${outOfRangeIr ? `<div class="sep-item" style="background:rgba(248,113,113,.12);border:1px solid rgba(248,113,113,.3);border-radius:8px;padding:.6rem .8rem;margin-bottom:.75rem;color:#f87171;font-weight:600;font-family:'Inter','Helvetica Neue',sans-serif;font-size:13px">⚠️ Cible hors de portée même en IR — portée IR estimée ≈ ${dVisIr != null ? Math.round(dVisIr) : '—'} km pour ${distKm != null ? Math.round(distKm) : '—'} km à parcourir.</div>` : ''}
+    ${outOfRangeIr ? `<div class="sep-item" style="background:rgba(248,113,113,.12);border:1px solid rgba(248,113,113,.3);border-radius:8px;padding:.6rem .8rem;margin-bottom:.75rem;color:#f87171;font-weight:600;font-family:'Inter','Helvetica Neue',sans-serif;font-size:13px">⚠️ Cible hors de portée même en IR — portée IR estimée ≈ ${dVisIr != null ? Math.round(dVisIr) : '—'} km pour ${distKm != null ? Math.round(distKm) : '—'} km à parcourir.</div>` : nearRangeLimitIr ? `<div class="sep-item" style="background:rgba(251,146,60,.12);border:1px solid rgba(251,146,60,.3);border-radius:8px;padding:.6rem .8rem;margin-bottom:.75rem;color:#fb923c;font-weight:600;font-family:'Inter','Helvetica Neue',sans-serif;font-size:13px">ℹ️ Distance proche de la limite de portée estimée (≈ ${dVisIr != null ? Math.round(dVisIr) : '—'} km pour ${distKm != null ? Math.round(distKm) : '—'} km à parcourir) — la distance risque de jouer contre la vision malgré des paramètres favorables.</div>` : ''}
     <div class="sep-section sep-good">📊 Paramètres atmosphériques IR</div>
     ${fmtParam('💧', 'Vapeur eau colonne (PWV)', pwv, ' mm', pwvPts, 40, pwvVerdict)}
     ${fmtParam('🌡️', 'Sécheresse T-Td (spread)', spread, '°C', spreadPts, 25, spreadVerdict)}
@@ -6200,7 +6215,7 @@ function openIRModal(dataB64) {
       <div style="font-size:11px;color:var(--text3);font-family:'Inter','Helvetica Neue',sans-serif;line-height:1.6">
         ℹ️ Score basé sur : PWV colonne (40pts) · Spread T-Td (25pts) · Visibilité (20pts) · Nuages bas (15pts) · Nuages moyens/hauts (15pts, recalé sur 100)<br>
         Diffusion Rayleigh ~5× inférieure à 850nm vs 550nm sur la brume/aérosols fins — mais les nuages moyens/hauts opaques (diffusion de Mie) bloquent l'IR quasi comme le visible.<br>
-        Portée optique IR recalculée à partir de l'extinction Koschmieder du module principal (σ_IR ≈ σ_visible / ${IR_RATIO_RAYLEIGH_VS_VISIBLE}) — le score est plafonné si la cible reste hors de portée même en IR.
+        Portée optique IR recalculée à partir de l'extinction Koschmieder du module principal (σ_IR ≈ σ_visible / ${IR_RATIO_RAYLEIGH_VS_VISIBLE}) — le score est modulé progressivement (et non plus plafonné brutalement) à mesure que la cible approche puis dépasse cette limite.
       </div>
     </div>
   `;
